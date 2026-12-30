@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import { pool } from '../../config/db.js';
+import { isValidUuid } from '../../config/constants.js';
 
 const router = Router();
+
 
 function cleanText(value) {
   if (value === null || value === undefined) return null;
@@ -9,7 +11,78 @@ function cleanText(value) {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-// GET /api/classes — List active classes (supports ?search=...)
+function handlePgError(res, err) {
+  if (err?.code === '22P02') {
+    return res.status(400).json({ error: 'Invalid input syntax' });
+  }
+  if (err?.code === '23505') {
+    return res.status(409).json({ error: 'A class with that name already exists' });
+  }
+  if (err?.code === '23503') {
+    return res.status(400).json({ error: 'Referenced record does not exist' });
+  }
+  return res.status(500).json({ error: err?.message || 'Internal server error' });
+}
+
+async function updateClassName(id, name, res) {
+  try {
+    const { rows } = await pool.query(
+      `
+      UPDATE public.classes
+      SET name = $1
+      WHERE id = $2
+        AND deleted_at IS NULL
+      RETURNING id, name, deleted_at;
+      `,
+      [name.trim(), id]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Active class not found' });
+    }
+
+    return res.json({
+      id: rows[0].id,
+      class: rows[0],
+    });
+  } catch (err) {
+    return handlePgError(res, err);
+  }
+}
+
+
+// GET /admin/classes/dropdown — Lightweight list for dropdown menus
+router.get('/dropdown', async (req, res) => {
+  const search = cleanText(req.query.search);
+
+  try {
+    const values = [];
+    let searchClause = '';
+
+    if (search) {
+      values.push(`%${search}%`);
+      searchClause = 'AND name ILIKE $1';
+    }
+
+    const { rows } = await pool.query(
+      `
+      SELECT id, name
+      FROM public.classes
+      WHERE deleted_at IS NULL
+        ${searchClause}
+      ORDER BY name ASC;
+      `,
+      values
+    );
+
+    return res.json(rows);
+  } catch (err) {
+    return handlePgError(res, err);
+  }
+});
+
+
+// GET /admin/classes — List active classes (supports ?search=...)
 router.get('/', async (req, res) => {
   const search = cleanText(req.query.search);
 
@@ -28,7 +101,9 @@ router.get('/', async (req, res) => {
         c.id,
         c.name,
         c.deleted_at,
-        COUNT(DISTINCT s.id) FILTER (WHERE s.id IS NOT NULL)::int AS subject_count
+        COUNT(DISTINCT cs.subject_id) FILTER (
+          WHERE cs.deleted_at IS NULL AND s.id IS NOT NULL
+        )::int AS subject_count
       FROM public.classes c
       LEFT JOIN public.class_subjects cs
         ON cs.class_id = c.id
@@ -46,13 +121,16 @@ router.get('/', async (req, res) => {
 
     return res.json(rows);
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 
-// GET /api/classes/:id — Details for a single active class, its subjects, and fees
+// GET /admin/classes/:id — Details for a single active class, its subjects, and fees
 router.get('/:id', async (req, res) => {
   const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return res.status(400).json({ error: 'Invalid class id UUID' });
+  }
 
   try {
     const classRes = await pool.query(
@@ -121,8 +199,9 @@ router.get('/:id', async (req, res) => {
       fees: feesRes.rows,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
+
 
 export default router;

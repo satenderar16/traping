@@ -1,14 +1,27 @@
 import { Router } from 'express';
 import { pool } from '../../config/db.js';
+import { isValidUuid } from '../../config/constants.js';
 
 const router = Router();
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function cleanText(value) {
   if (value === null || value === undefined) return null;
   const trimmed = String(value).trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function handlePgError(res, err) {
+  if (err?.code === '22P02') {
+    return res.status(400).json({ error: 'Invalid input syntax' });
+  }
+  if (err?.code === '23505') {
+    return res.status(409).json({ error: 'A subject with that name already exists' });
+  }
+  if (err?.code === '23503') {
+    return res.status(400).json({ error: 'Referenced class does not exist' });
+  }
+  return res.status(500).json({ error: err?.message || 'Internal server error' });
 }
 
 function parseClassIds(body) {
@@ -34,7 +47,7 @@ function parseClassIds(body) {
   ];
 
   for (const id of normalized) {
-    if (!UUID_REGEX.test(id)) {
+    if (!isValidUuid(id)) {
       return { provided: true, ids: [], error: `Invalid class UUID: ${id}` };
     }
   }
@@ -113,10 +126,60 @@ async function getSubjectWithClasses(clientOrPool, subjectId) {
   return rows[0] ?? null;
 }
 
+
+// GET /admin/subjects/dropdown — Lightweight list for dropdown menus (supports ?class_id=, ?search=)
+router.get('/dropdown', async (req, res) => {
+  const classId = cleanText(req.query.class_id);
+  const search = cleanText(req.query.search);
+
+  if (classId && !isValidUuid(classId)) {
+    return res.status(400).json({ error: 'Invalid class_id UUID' });
+  }
+
+  try {
+    const values = [];
+    const conditions = ['s.deleted_at IS NULL'];
+    let joinClause = '';
+
+    if (classId) {
+      values.push(classId);
+      joinClause = `
+        INNER JOIN public.class_subjects cs
+          ON cs.subject_id = s.id
+         AND cs.class_id = $${values.length}
+      `;
+    }
+
+    if (search) {
+      values.push(`%${search}%`);
+      conditions.push(`s.name ILIKE $${values.length}`);
+    }
+
+    const { rows } = await pool.query(
+      `
+      SELECT DISTINCT s.id, s.name
+      FROM public.subjects s
+      ${joinClause}
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY s.name ASC;
+      `,
+      values
+    );
+
+    return res.json(rows);
+  } catch (err) {
+    return handlePgError(res, err);
+  }
+});
+
 // GET /admin/subjects — List active subjects (supports ?search=... and ?class_id=...)
 router.get('/', async (req, res) => {
   const search = cleanText(req.query.search);
   const classId = cleanText(req.query.class_id);
+
+  if (classId && !isValidUuid(classId)) {
+    return res.status(400).json({ error: 'Invalid class_id UUID' });
+  }
 
   try {
     const values = [];
@@ -187,13 +250,16 @@ router.get('/', async (req, res) => {
 
     return res.json(rows);
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 
 // GET /admin/subjects/:id — Details for a single active subject, its classes, and fees
 router.get('/:id', async (req, res) => {
   const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return res.status(400).json({ error: 'Invalid subject id UUID' });
+  }
 
   try {
     const subject = await getSubjectWithClasses(pool, id);
@@ -233,7 +299,7 @@ router.get('/:id', async (req, res) => {
       fees: feesRes.rows,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 
@@ -280,15 +346,19 @@ router.post('/', async (req, res) => {
     });
   } catch (err) {
     await client.query('ROLLBACK');
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   } finally {
     client.release();
   }
 });
 
-// PUT /admin/subjects/:id — Full update of an active subject and its class_subjects links
+// PUT /admin/subjects/:id — Strict full update of an active subject and its class_subjects links
 router.put('/:id', async (req, res) => {
   const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return res.status(400).json({ error: 'Invalid subject id UUID' });
+  }
+
   const body = req.body ?? {};
   const { name, about = null } = body;
 
@@ -324,9 +394,7 @@ router.put('/:id', async (req, res) => {
       return res.status(404).json({ error: 'Active subject not found' });
     }
 
-    if (parsedClasses.provided) {
-      await syncSubjectClasses(client, id, parsedClasses.ids, { replace: true });
-    }
+    await syncSubjectClasses(client, id, parsedClasses.ids, { replace: true });
 
     const fullSubject = await getSubjectWithClasses(client, id);
     await client.query('COMMIT');
@@ -337,7 +405,7 @@ router.put('/:id', async (req, res) => {
     });
   } catch (err) {
     await client.query('ROLLBACK');
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   } finally {
     client.release();
   }
@@ -346,6 +414,10 @@ router.put('/:id', async (req, res) => {
 // PATCH /admin/subjects/:id — Partial update of an active subject and/or class links
 router.patch('/:id', async (req, res) => {
   const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return res.status(400).json({ error: 'Invalid subject id UUID' });
+  }
+
   const body = req.body ?? {};
   const { name, about } = body;
 
@@ -429,7 +501,7 @@ router.patch('/:id', async (req, res) => {
     });
   } catch (err) {
     await client.query('ROLLBACK');
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   } finally {
     client.release();
   }

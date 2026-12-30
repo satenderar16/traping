@@ -20,6 +20,6 @@ router.get('/health', async (_req, res) => {
 
 router.use('/api/auth', adminAuth,authRouter);//adminAuth required only the admin_key access to signin as user:
 router.use('/api',requireAuth, apiRouter);
-router.use('/admin', requireAuth, adminRouter);
+router.use('/admin',requireAuth, adminRouter);
 
 export default router;

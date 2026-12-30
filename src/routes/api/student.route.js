@@ -1,10 +1,13 @@
 import { Router } from 'express';
 import { pool } from '../../config/db.js';
+import {
+  UUID_REGEX,
+  PAGINATION,
+  isValidUuid,
+  parsePagination,
+} from '../../config/constants.js';
 
 const router = Router();
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ALLOWED_BATCHES = new Set(['i', 'ii', 'iii']); // can be updated based on DB
 
 function cleanText(value) {
   if (value === null || value === undefined) return null;
@@ -12,66 +15,107 @@ function cleanText(value) {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function parsePositiveInt(value, fallback = null) {
-  const parsed = Number(value);
-  if (Number.isInteger(parsed) && parsed > 0) return parsed;
-  return fallback;
+function parsePositiveInt(value) {
+  if (value === null || value === undefined) return null;
+  const trimmed = String(value).trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
-function parseBatchList(rawBatch) {
-  const cleaned = cleanText(rawBatch);
-  if (!cleaned) return { batches: [], invalid: [] };
+function appendEntityFilterCondition(
+  values,
+  conditions,
+  {
+    filterValue,
+    academicYearId,
+    tableName,
+    alias,
+    joinSql,
+    idColumn,
+    nameColumn,
+  }
+) {
+  if (!filterValue) return;
 
-  const parts = [
-    ...new Set(
-      cleaned
-        .split(',')
-        .map((item) => item.trim().toLowerCase())
-        .filter(Boolean)
-    ),
-  ];
+  let yearClause = '';
+  if (academicYearId) {
+    values.push(academicYearId);
+    yearClause = ` AND say_flt.academic_year_id = $${values.length}`;
+  }
 
-  const batches = parts.filter((b) => ALLOWED_BATCHES.has(b));
-  const invalid = parts.filter((b) => !ALLOWED_BATCHES.has(b));
+  values.push(`%${filterValue}%`);
+  const likeIdx = values.length;
 
-  return { batches, invalid };
+  if (isValidUuid(filterValue)) {
+    values.push(filterValue);
+    const uuidIdx = values.length;
+    conditions.push(`
+      EXISTS (
+        SELECT 1
+        FROM public.students_in_academic_year say_flt
+        INNER JOIN ${tableName} ${alias}
+          ON ${alias}.student_academic_year_id = say_flt.id
+         AND ${alias}.deleted_at IS NULL
+        ${joinSql}
+        WHERE say_flt.student_id = s.id
+          AND say_flt.deleted_at IS NULL
+          ${yearClause}
+          AND (${idColumn} = $${uuidIdx}::uuid OR ${nameColumn} ILIKE $${likeIdx})
+      )
+    `);
+  } else {
+    conditions.push(`
+      EXISTS (
+        SELECT 1
+        FROM public.students_in_academic_year say_flt
+        INNER JOIN ${tableName} ${alias}
+          ON ${alias}.student_academic_year_id = say_flt.id
+         AND ${alias}.deleted_at IS NULL
+        ${joinSql}
+        WHERE say_flt.student_id = s.id
+          AND say_flt.deleted_at IS NULL
+          ${yearClause}
+          AND ${nameColumn} ILIKE $${likeIdx}
+      )
+    `);
+  }
 }
 
-// GET /api/students/search — Paginated search by contact, fathername and filter by class, batch
+// GET /api/students/search — Paginated search by name, student_code, contact, fathername, class, batch_id
 router.get('/search', async (req, res) => {
+  const queryText = cleanText(req.query.q ?? req.query.name ?? req.query.student_id);
   const contactFilter = cleanText(req.query.contact);
   const fatherNameFilter = cleanText(req.query.fathername ?? req.query.father_name);
-  const classFilter = cleanText(req.query.class);
+  const classFilter = cleanText(req.query.class ?? req.query.class_id);
+  const batchIdFilter = cleanText(req.query.batch_id);
   const academicYearId =
-    req.query.academic_year_id !== undefined
+    req.query.academic_year_id !== undefined && String(req.query.academic_year_id).trim() !== ''
       ? parsePositiveInt(req.query.academic_year_id)
       : null;
 
-  const page = req.query.page !== undefined ? parsePositiveInt(req.query.page) : 1;
-  const rawLimit = req.query.limit !== undefined ? parsePositiveInt(req.query.limit) : 20;
-
-  if (req.query.academic_year_id !== undefined && !academicYearId) {
+  if (
+    req.query.academic_year_id !== undefined &&
+    String(req.query.academic_year_id).trim() !== '' &&
+    !academicYearId
+  ) {
     return res.status(400).json({ error: 'academic_year_id must be a positive integer' });
   }
-  if (!page) {
-    return res.status(400).json({ error: 'page must be a positive integer' });
-  }
-  if (!rawLimit) {
-    return res.status(400).json({ error: 'limit must be a positive integer' });
+  if (batchIdFilter && !isValidUuid(batchIdFilter)) {
+    return res.status(400).json({ error: 'batch_id must be a valid UUID' });
   }
 
-  const { batches: batchList, invalid: invalidBatches } = parseBatchList(req.query.batch);
-  if (invalidBatches.length > 0) {
-    return res.status(400).json({
-      error: `Invalid batch value(s): ${invalidBatches.join(', ')}. Allowed batches: i, ii, iii`,
-    });
-  }
-
-  const limit = Math.min(rawLimit, 100);
-  const offset = (page - 1) * limit;
+  const { limit, offset } = parsePagination(req.query);
+  const page = Math.floor(offset / limit) + 1;
 
   const values = [];
   const conditions = ['s.deleted_at IS NULL'];
+
+  if (queryText) {
+    values.push(`%${queryText}%`);
+    const idx = values.length;
+    conditions.push(`(s.name ILIKE $${idx} OR s.student_id ILIKE $${idx})`);
+  }
 
   if (contactFilter) {
     values.push(`%${contactFilter}%`);
@@ -94,41 +138,22 @@ router.get('/search', async (req, res) => {
     conditions.push(`s.father_name ILIKE $${values.length}`);
   }
 
-  if (classFilter) {
-    values.push(`%${classFilter}%`);
-    const likeIdx = values.length;
-    values.push(classFilter);
-    const exactIdx = values.length;
+  appendEntityFilterCondition(values, conditions, {
+    filterValue: classFilter,
+    academicYearId,
+    tableName: 'public.passed',
+    alias: 'p_cls',
+    joinSql: `
+      LEFT JOIN public.classes cl_cls
+        ON cl_cls.id = p_cls.class_id
+       AND cl_cls.deleted_at IS NULL
+    `,
+    idColumn: 'p_cls.class_id',
+    nameColumn: 'cl_cls.name',
+  });
 
-    let yearClause = '';
-    if (academicYearId) {
-      values.push(academicYearId);
-      yearClause = ` AND say_cls.academic_year_id = $${values.length}`;
-    }
-
-    conditions.push(`
-      EXISTS (
-        SELECT 1
-        FROM public.students_in_academic_year say_cls
-        INNER JOIN public.passed p_cls
-          ON p_cls.student_academic_year_id = say_cls.id
-         AND p_cls.deleted_at IS NULL
-        LEFT JOIN public.classes cl_cls
-          ON cl_cls.id = p_cls.class_id
-         AND cl_cls.deleted_at IS NULL
-        WHERE say_cls.student_id = s.id
-          AND say_cls.deleted_at IS NULL
-          ${yearClause}
-          AND (
-            cl_cls.name ILIKE $${likeIdx}
-            OR p_cls.class_id::text = $${exactIdx}
-          )
-      )
-    `);
-  }
-
-  if (batchList.length > 0) {
-    values.push(batchList);
+  if (batchIdFilter) {
+    values.push(batchIdFilter);
     const batchIdx = values.length;
 
     let yearClause = '';
@@ -147,12 +172,11 @@ router.get('/search', async (req, res) => {
         WHERE say_bat.student_id = s.id
           AND say_bat.deleted_at IS NULL
           ${yearClause}
-          AND p_bat.batch = ANY($${batchIdx}::public.batch_type[])
+          AND p_bat.batch_id = $${batchIdx}::uuid
       )
     `);
   }
 
-  // Fetch limit + 1 to detect whether another page exists
   values.push(limit + 1);
   const limitParamIdx = values.length;
 
@@ -164,6 +188,7 @@ router.get('/search', async (req, res) => {
       `
       SELECT
         s.id,
+        s.student_id AS student_code,
         s.name,
         s.father_name,
         s.created_at,
@@ -178,13 +203,15 @@ router.get('/search', async (req, res) => {
               'academic_year_id', say.academic_year_id,
               'academic_year', ay.year,
               'status', say.status,
+              'last_updated', say.last_updated,
               'class_id', cl.id,
               'class_name', cl.name,
-              'batch', p.batch,
+              'batch_id', b.id,
+              'batch_name', b.name,
               'medium', p.medium
             )
           ) FILTER (WHERE say.id IS NOT NULL),
-          '[]'
+          '[]'::json
         ) AS enrollments
       FROM public.students s
       LEFT JOIN public.student_contact sc
@@ -205,8 +232,11 @@ router.get('/search', async (req, res) => {
       LEFT JOIN public.classes cl
         ON cl.id = p.class_id
        AND cl.deleted_at IS NULL
+      LEFT JOIN public.batch b
+        ON b.id = p.batch_id
+       AND b.deleted_at IS NULL
       WHERE ${conditions.join(' AND ')}
-      GROUP BY s.id, s.name, s.father_name, s.created_at
+      GROUP BY s.id, s.student_id, s.name, s.father_name, s.created_at
       ORDER BY s.name ASC, s.id ASC
       LIMIT $${limitParamIdx}
       OFFSET $${offsetParamIdx};
@@ -215,20 +245,23 @@ router.get('/search', async (req, res) => {
     );
 
     const has_next = rows.length > limit;
-    const has_prev = page > 1;
+    const has_prev = offset > 0;
     const students = has_next ? rows.slice(0, limit) : rows;
 
     return res.json({
       page,
       limit,
+      offset,
+      max_limit: PAGINATION.MAX_LIMIT,
       count: students.length,
       has_next,
       has_prev,
       filters: {
+        q: queryText,
         contact: contactFilter,
         fathername: fatherNameFilter,
         class: classFilter,
-        batch: batchList,
+        batch_id: batchIdFilter,
         academic_year_id: academicYearId,
       },
       students,
@@ -238,11 +271,9 @@ router.get('/search', async (req, res) => {
   }
 });
 
-// GET /api/students/:student_id/:academic_year_id — Student details for a specific academic year
+// GET /api/students/:student_id/:academic_year_id — UI detail view for one academic year
 router.get('/:student_id/:academic_year_id', async (req, res, next) => {
   const { student_id } = req.params;
-
-  // Let non-UUID first-segment requests fall through to /:academic_year_id
   if (!UUID_REGEX.test(student_id)) {
     return next();
   }
@@ -257,6 +288,7 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
       `
       SELECT
         s.id AS student_id,
+        s.student_id AS student_code,
         s.name,
         s.father_name,
         s.created_at,
@@ -287,6 +319,7 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
         AND say.academic_year_id = $2
       GROUP BY
         s.id,
+        s.student_id,
         s.name,
         s.father_name,
         s.created_at,
@@ -309,14 +342,15 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
     const sayId = enrollment.student_academic_year_id;
 
     const [classesRes, subjectsRes, receiptsRes] = await Promise.all([
-      // 1. Classes & batches (passed)
       pool.query(
         `
         SELECT
-          p.id AS passed_id,
           p.class_id,
           cl.name AS class_name,
-          p.batch,
+          p.batch_id,
+          b.name AS batch_name,
+          b.start_at AS batch_start_at,
+          b.end_at AS batch_end_at,
           p.medium,
           p.doa,
           p.doc,
@@ -325,6 +359,9 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
         LEFT JOIN public.classes cl
           ON cl.id = p.class_id
          AND cl.deleted_at IS NULL
+        LEFT JOIN public.batch b
+          ON b.id = p.batch_id
+         AND b.deleted_at IS NULL
         WHERE p.student_academic_year_id = $1
           AND p.deleted_at IS NULL
         ORDER BY cl.name ASC NULLS LAST;
@@ -332,11 +369,9 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
         [sayId]
       ),
 
-      // 2. Enrolled subjects (studies) + standard subject fee (fees)
       pool.query(
         `
-        SELECT DISTINCT ON (st.id)
-          st.id AS studies_id,
+        SELECT DISTINCT ON (st.subject_id)
           st.subject_id,
           sub.name AS subject_name,
           sub.about AS subject_about,
@@ -366,20 +401,19 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
          AND (p.class_id IS NULL OR f.class_id = p.class_id)
         WHERE st.student_academic_year_id = $1
           AND st.deleted_at IS NULL
-        ORDER BY st.id, cl.name ASC NULLS LAST, sub.name ASC NULLS LAST;
+        ORDER BY st.subject_id, cl.name ASC NULLS LAST;
         `,
         [sayId, academicYearId]
       ),
 
-      // 3. Receipts (fee_receipt + receipts)
       pool.query(
         `
         SELECT
-          fr.id AS fee_receipt_id,
           fr.status AS fee_receipt_status,
           fr.subject_id,
           sub.name AS subject_name,
           r.id AS receipt_id,
+          BTRIM(r.receipt_id) AS receipt_code,
           r.date,
           r.from_to,
           r.amount_paid,
@@ -395,11 +429,15 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
          AND sub.deleted_at IS NULL
         WHERE fr.student_academic_year_id = $1
           AND fr.deleted_at IS NULL
-        ORDER BY r.date DESC, r.id DESC;
+        ORDER BY r.date DESC, BTRIM(r.receipt_id) DESC;
         `,
         [sayId]
       ),
     ]);
+
+    const activeMonthlyFee = subjectsRes.rows
+      .filter((item) => item.status === 'active')
+      .reduce((sum, item) => sum + Number(item.amount_decided || 0), 0);
 
     const totalDecided = subjectsRes.rows.reduce(
       (sum, item) => sum + Number(item.amount_decided || 0),
@@ -413,10 +451,13 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
       (sum, item) => sum + Number(item.amount_paid || 0),
       0
     );
+    const currentBalance =
+      receiptsRes.rows.length > 0 ? Number(receiptsRes.rows[0].balanced || 0) : 0;
 
     return res.json({
       student: {
         id: enrollment.student_id,
+        student_code: enrollment.student_code,
         name: enrollment.name,
         father_name: enrollment.father_name,
         created_at: enrollment.created_at,
@@ -433,10 +474,11 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
       subjects: subjectsRes.rows,
       receipts: receiptsRes.rows,
       fee_summary: {
+        active_monthly_fee: Number(activeMonthlyFee.toFixed(2)),
         total_standard_fee: Number(totalStandardFee.toFixed(2)),
         total_amount_decided: Number(totalDecided.toFixed(2)),
         total_amount_paid: Number(totalPaid.toFixed(2)),
-        remaining_balance: Number((totalDecided - totalPaid).toFixed(2)),
+        current_balance: Number(currentBalance.toFixed(2)),
       },
     });
   } catch (err) {
@@ -444,7 +486,7 @@ router.get('/:student_id/:academic_year_id', async (req, res, next) => {
   }
 });
 
-// GET /api/students/:student_id — Student details, academic years, and receipts
+// GET /api/students/:student_id — Student profile, all academic years, and receipts
 router.get('/:student_id', async (req, res, next) => {
   const { student_id } = req.params;
   if (!UUID_REGEX.test(student_id)) {
@@ -456,6 +498,7 @@ router.get('/:student_id', async (req, res, next) => {
       `
       SELECT
         s.id,
+        s.student_id AS student_code,
         s.name,
         s.father_name,
         s.created_at,
@@ -472,7 +515,7 @@ router.get('/:student_id', async (req, res, next) => {
        AND c.deleted_at IS NULL
       WHERE s.id = $1
         AND s.deleted_at IS NULL
-      GROUP BY s.id, s.name, s.father_name, s.created_at;
+      GROUP BY s.id, s.student_id, s.name, s.father_name, s.created_at;
       `,
       [student_id]
     );
@@ -492,11 +535,11 @@ router.get('/:student_id', async (req, res, next) => {
         COALESCE(
           JSON_AGG(
             DISTINCT JSONB_BUILD_OBJECT(
-              'fee_receipt_id', fr.id,
               'fee_receipt_status', fr.status,
               'subject_id', fr.subject_id,
               'subject_name', sub.name,
               'receipt_id', r.id,
+              'receipt_code', BTRIM(r.receipt_id),
               'date', r.date,
               'from_to', r.from_to,
               'amount_paid', r.amount_paid,
@@ -504,8 +547,8 @@ router.get('/:student_id', async (req, res, next) => {
               'received_by', r.received_by,
               'note', r.note
             )
-          ) FILTER (WHERE fr.id IS NOT NULL AND r.id IS NOT NULL),
-          '[]'
+          ) FILTER (WHERE fr.receipt_id IS NOT NULL AND r.id IS NOT NULL),
+          '[]'::json
         ) AS receipts
       FROM public.students_in_academic_year say
       LEFT JOIN public.academic_year ay
@@ -539,6 +582,7 @@ router.get('/:student_id', async (req, res, next) => {
     return res.json({
       student: {
         id: row.id,
+        student_code: row.student_code,
         name: row.name,
         father_name: row.father_name,
         created_at: row.created_at,
@@ -551,34 +595,24 @@ router.get('/:student_id', async (req, res, next) => {
   }
 });
 
-// GET /api/students/:academic_year_id?page=1&limit=20&class=...&subject=...&batch=...
+// GET /api/students/:academic_year_id — Paginated roster for a single academic year
 router.get('/:academic_year_id', async (req, res) => {
   const academicYearId = parsePositiveInt(req.params.academic_year_id);
-  const page = req.query.page !== undefined ? parsePositiveInt(req.query.page) : 1;
-  const rawLimit = req.query.limit !== undefined ? parsePositiveInt(req.query.limit) : 20;
-
   if (!academicYearId) {
     return res.status(400).json({ error: 'Valid positive integer academic_year_id is required' });
   }
-  if (!page) {
-    return res.status(400).json({ error: 'page must be a positive integer' });
-  }
-  if (!rawLimit) {
-    return res.status(400).json({ error: 'limit must be a positive integer' });
-  }
 
-  const classFilter = cleanText(req.query.class);
-  const subjectFilter = cleanText(req.query.subject);
-  const { batches: batchList, invalid: invalidBatches } = parseBatchList(req.query.batch);
+  const classFilter = cleanText(req.query.class ?? req.query.class_id);
+  const subjectFilter = cleanText(req.query.subject ?? req.query.subject_id);
+  const batchIdFilter = cleanText(req.query.batch_id);
+  const statusFilter = cleanText(req.query.status)?.toLowerCase() ?? null;
 
-  if (invalidBatches.length > 0) {
-    return res.status(400).json({
-      error: `Invalid batch value(s): ${invalidBatches.join(', ')}. Allowed batches: i, ii, iii`,
-    });
+  if (batchIdFilter && !isValidUuid(batchIdFilter)) {
+    return res.status(400).json({ error: 'batch_id must be a valid UUID' });
   }
 
-  const limit = Math.min(rawLimit, 100);
-  const offset = (page - 1) * limit;
+  const { limit, offset } = parsePagination(req.query);
+  const page = Math.floor(offset / limit) + 1;
 
   const values = [academicYearId];
   const conditions = [
@@ -587,65 +621,92 @@ router.get('/:academic_year_id', async (req, res) => {
     'say.academic_year_id = $1',
   ];
 
+  if (statusFilter && ['active', 'inactive', 'complete'].includes(statusFilter)) {
+    values.push(statusFilter);
+    conditions.push(`say.status = $${values.length}::public.status_type`);
+  }
+
   if (classFilter) {
     values.push(`%${classFilter}%`);
-    const idx = values.length;
-    values.push(classFilter);
-    const exactIdx = values.length;
-    conditions.push(`
-      EXISTS (
-        SELECT 1
-        FROM public.passed p_cls
-        LEFT JOIN public.classes cl_cls
-          ON cl_cls.id = p_cls.class_id
-         AND cl_cls.deleted_at IS NULL
-        WHERE p_cls.student_academic_year_id = say.id
-          AND p_cls.deleted_at IS NULL
-          AND (
-            cl_cls.name ILIKE $${idx}
-            OR p_cls.class_id::text = $${exactIdx}
-          )
-      )
-    `);
+    const likeIdx = values.length;
+    if (isValidUuid(classFilter)) {
+      values.push(classFilter);
+      const exactIdx = values.length;
+      conditions.push(`
+        EXISTS (
+          SELECT 1
+          FROM public.passed p_cls
+          LEFT JOIN public.classes cl_cls
+            ON cl_cls.id = p_cls.class_id
+           AND cl_cls.deleted_at IS NULL
+          WHERE p_cls.student_academic_year_id = say.id
+            AND p_cls.deleted_at IS NULL
+            AND (p_cls.class_id = $${exactIdx}::uuid OR cl_cls.name ILIKE $${likeIdx})
+        )
+      `);
+    } else {
+      conditions.push(`
+        EXISTS (
+          SELECT 1
+          FROM public.passed p_cls
+          LEFT JOIN public.classes cl_cls
+            ON cl_cls.id = p_cls.class_id
+           AND cl_cls.deleted_at IS NULL
+          WHERE p_cls.student_academic_year_id = say.id
+            AND p_cls.deleted_at IS NULL
+            AND cl_cls.name ILIKE $${likeIdx}
+        )
+      `);
+    }
   }
 
   if (subjectFilter) {
     values.push(`%${subjectFilter}%`);
-    const idx = values.length;
-    values.push(subjectFilter);
-    const exactIdx = values.length;
-    conditions.push(`
-      EXISTS (
-        SELECT 1
-        FROM public.studies st_sub
-        LEFT JOIN public.subjects sub_sub
-          ON sub_sub.id = st_sub.subject_id
-         AND sub_sub.deleted_at IS NULL
-        WHERE st_sub.student_academic_year_id = say.id
-          AND st_sub.deleted_at IS NULL
-          AND (
-            sub_sub.name ILIKE $${idx}
-            OR st_sub.subject_id::text = $${exactIdx}
-          )
-      )
-    `);
+    const likeIdx = values.length;
+    if (isValidUuid(subjectFilter)) {
+      values.push(subjectFilter);
+      const exactIdx = values.length;
+      conditions.push(`
+        EXISTS (
+          SELECT 1
+          FROM public.studies st_sub
+          LEFT JOIN public.subjects sub_sub
+            ON sub_sub.id = st_sub.subject_id
+           AND sub_sub.deleted_at IS NULL
+          WHERE st_sub.student_academic_year_id = say.id
+            AND st_sub.deleted_at IS NULL
+            AND (st_sub.subject_id = $${exactIdx}::uuid OR sub_sub.name ILIKE $${likeIdx})
+        )
+      `);
+    } else {
+      conditions.push(`
+        EXISTS (
+          SELECT 1
+          FROM public.studies st_sub
+          LEFT JOIN public.subjects sub_sub
+            ON sub_sub.id = st_sub.subject_id
+           AND sub_sub.deleted_at IS NULL
+          WHERE st_sub.student_academic_year_id = say.id
+            AND st_sub.deleted_at IS NULL
+            AND sub_sub.name ILIKE $${likeIdx}
+        )
+      `);
+    }
   }
 
-  if (batchList.length > 0) {
-    values.push(batchList);
-    const batchIdx = values.length;
+  if (batchIdFilter) {
+    values.push(batchIdFilter);
     conditions.push(`
       EXISTS (
         SELECT 1
         FROM public.passed p_bat
         WHERE p_bat.student_academic_year_id = say.id
           AND p_bat.deleted_at IS NULL
-          AND LOWER(TRIM(p_bat.batch::text)) = ANY($${batchIdx}::text[])
+          AND p_bat.batch_id = $${values.length}::uuid
       )
     `);
   }
 
-  // Fetch limit + 1 to determine has_next accurately
   values.push(limit + 1);
   const limitParamIdx = values.length;
 
@@ -657,12 +718,14 @@ router.get('/:academic_year_id', async (req, res) => {
       `
       SELECT
         s.id,
+        s.student_id AS student_code,
         s.name,
         s.father_name,
         say.id AS student_academic_year_id,
         say.academic_year_id,
         ay.year AS academic_year,
         say.status,
+        say.last_updated,
         COALESCE(
           ARRAY_AGG(DISTINCT c.contact) FILTER (WHERE c.contact IS NOT NULL),
           '{}'
@@ -673,21 +736,23 @@ router.get('/:academic_year_id', async (req, res) => {
               'subject_id', sub.id,
               'subject_name', sub.name,
               'medium', st.medium,
-              'status', st.status
+              'status', st.status,
+              'amount_decided', st.amount_decided
             )
-          ) FILTER (WHERE st.id IS NOT NULL),
-          '[]'
+          ) FILTER (WHERE st.subject_id IS NOT NULL),
+          '[]'::json
         ) AS subjects,
         COALESCE(
           JSON_AGG(
             DISTINCT JSONB_BUILD_OBJECT(
               'class_id', cl.id,
               'class_name', cl.name,
-              'batch', p.batch,
+              'batch_id', b.id,
+              'batch_name', b.name,
               'medium', p.medium
             )
-          ) FILTER (WHERE p.id IS NOT NULL),
-          '[]'
+          ) FILTER (WHERE p.class_id IS NOT NULL),
+          '[]'::json
         ) AS classes_batches
       FROM public.students s
       INNER JOIN public.students_in_academic_year say
@@ -713,15 +778,20 @@ router.get('/:academic_year_id', async (req, res) => {
       LEFT JOIN public.classes cl
         ON cl.id = p.class_id
        AND cl.deleted_at IS NULL
+      LEFT JOIN public.batch b
+        ON b.id = p.batch_id
+       AND b.deleted_at IS NULL
       WHERE ${conditions.join(' AND ')}
       GROUP BY
         s.id,
+        s.student_id,
         s.name,
         s.father_name,
         say.id,
         say.academic_year_id,
         ay.year,
-        say.status
+        say.status,
+        say.last_updated
       ORDER BY s.name ASC, s.id ASC
       LIMIT $${limitParamIdx}
       OFFSET $${offsetParamIdx};
@@ -730,20 +800,23 @@ router.get('/:academic_year_id', async (req, res) => {
     );
 
     const has_next = rows.length > limit;
-    const has_prev = page > 1;
+    const has_prev = offset > 0;
     const students = has_next ? rows.slice(0, limit) : rows;
 
     return res.json({
       academic_year_id: academicYearId,
       page,
       limit,
+      offset,
+      max_limit: PAGINATION.MAX_LIMIT,
       count: students.length,
       has_next,
       has_prev,
       filters: {
         class: classFilter,
         subject: subjectFilter,
-        batch: batchList,
+        batch_id: batchIdFilter,
+        status: statusFilter,
       },
       students,
     });

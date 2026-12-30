@@ -8,7 +8,6 @@ import classRoute from './class.route.js';
 import academicYearRoute from './academic-year.route.js';
 
 const router = Router();
-
 router.use('/students', studentRouter);
 router.use('/receipts',receiptRouter);
 router.use('/fees', feeRoute);

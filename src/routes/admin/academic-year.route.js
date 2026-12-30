@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { pool } from '../../config/db.js';
-
+//TODO: we will update this after v0 as this endpoint can be replace by the supabase console. 
+// it will reduce UI over creation and endpoint overhead at this stage of project
 const router = Router();
 
 function cleanText(value) {
@@ -10,17 +11,56 @@ function cleanText(value) {
 }
 
 function parseYearId(rawId) {
-  const parsed = Number(rawId);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  if (typeof rawId === 'number') {
+    return Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+  }
+  if (typeof rawId === 'string') {
+    const trimmed = rawId.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
 }
 
-// GET /admin/academic-years — List active academic years (supports ?search=...)
+function handlePgError(res, err) {
+  if (err?.code === '22P02') {
+    return res.status(400).json({ error: 'Invalid input syntax' });
+  }
+  if (err?.code === '23505') {
+    return res.status(409).json({
+      error: 'An academic year with that id or label already exists',
+    });
+  }
+  if (err?.code === '23503') {
+    return res.status(400).json({
+      error: 'Referenced academic year is in use or invalid',
+    });
+  }
+  return res.status(500).json({ error: err?.message || 'Internal server error' });
+}
+
+
+
+// GET /admin/academic-years — List active academic years (supports ?search=... ?format=dropdown)
 router.get('/', async (req, res) => {
   const search = cleanText(req.query.search);
+const isDropdown = req.query.format === 'dropdown';
 
   try {
     const values = [];
     let searchClause = '';
+    if (isDropdown ) {
+      const { rows } = await pool.query(
+        `
+        SELECT id, year
+        FROM public.academic_year
+        WHERE deleted_at IS NULL
+        ORDER BY id DESC;
+        `
+      );
+      return res.json(rows);
+    }
 
     if (search) {
       values.push(`%${search}%`);
@@ -48,7 +88,7 @@ router.get('/', async (req, res) => {
 
     return res.json(rows);
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 
@@ -57,7 +97,7 @@ router.get('/:id', async (req, res) => {
   const yearId = parseYearId(req.params.id);
 
   if (!yearId) {
-    return res.status(400).json({ error: 'Valid integer id is required in URL' });
+    return res.status(400).json({ error: 'Valid positive integer id is required in URL' });
   }
 
   try {
@@ -128,18 +168,19 @@ router.get('/:id', async (req, res) => {
       fees: feesRes.rows,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 
 // POST /admin/academic-years — Create or restore an academic year
 router.post('/', async (req, res) => {
-  const yearId = parseYearId(req.body.id);
-  const cleanedYear = cleanText(req.body.year);
+  const body = req.body ?? {};
+  const yearId = parseYearId(body.id);
+  const cleanedYear = cleanText(body.year);
 
   if (!yearId || !cleanedYear) {
     return res.status(400).json({
-      error: 'Positive integer id and non-empty year are required',
+      error: 'Positive integer id (e.g. 2627) and non-empty year are required',
     });
   }
 
@@ -147,32 +188,33 @@ router.post('/', async (req, res) => {
     const { rows } = await pool.query(
       `
       INSERT INTO public.academic_year (id, year)
-      VALUES ($1, $2)
+      VALUES ($1::int, $2)
       ON CONFLICT (id) DO UPDATE
         SET year = EXCLUDED.year,
             deleted_at = NULL
-      RETURNING id, year, deleted_at;
+      RETURNING id, year, deleted_at, (xmax = 0) AS inserted;
       `,
       [yearId, cleanedYear]
     );
 
-    const created = rows[0];
-    return res.status(201).json({
-      id: created.id,
-      academic_year: created,
+    const { inserted, ...academicYear } = rows[0];
+    return res.status(inserted ? 201 : 200).json({
+      id: academicYear.id,
+      academic_year: academicYear,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 
 // PUT /admin/academic-years/:id — Full update of an active academic year
 router.put('/:id', async (req, res) => {
   const yearId = parseYearId(req.params.id);
-  const cleanedYear = cleanText(req.body.year);
+  const body = req.body ?? {};
+  const cleanedYear = cleanText(body.year);
 
   if (!yearId) {
-    return res.status(400).json({ error: 'Valid integer id is required in URL' });
+    return res.status(400).json({ error: 'Valid positive integer id is required in URL' });
   }
   if (!cleanedYear) {
     return res.status(400).json({ error: 'year is required for PUT' });
@@ -183,7 +225,7 @@ router.put('/:id', async (req, res) => {
       `
       UPDATE public.academic_year
       SET year = $1
-      WHERE id = $2
+      WHERE id = $2::int
         AND deleted_at IS NULL
       RETURNING id, year, deleted_at;
       `,
@@ -199,18 +241,19 @@ router.put('/:id', async (req, res) => {
       academic_year: rows[0],
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 
 // PATCH /admin/academic-years/:id — Partial update of an active academic year
 router.patch('/:id', async (req, res) => {
   const yearId = parseYearId(req.params.id);
-  const hasYear = Object.prototype.hasOwnProperty.call(req.body, 'year');
-  const cleanedYear = cleanText(req.body.year);
+  const body = req.body ?? {};
+  const hasYear = Object.prototype.hasOwnProperty.call(body, 'year');
+  const cleanedYear = cleanText(body.year);
 
   if (!yearId) {
-    return res.status(400).json({ error: 'Valid integer id is required in URL' });
+    return res.status(400).json({ error: 'Valid positive integer id is required in URL' });
   }
   if (!hasYear) {
     return res.status(400).json({ error: 'Provide at least one field to update: year' });
@@ -224,7 +267,7 @@ router.patch('/:id', async (req, res) => {
       `
       UPDATE public.academic_year
       SET year = $1
-      WHERE id = $2
+      WHERE id = $2::int
         AND deleted_at IS NULL
       RETURNING id, year, deleted_at;
       `,
@@ -240,7 +283,7 @@ router.patch('/:id', async (req, res) => {
       academic_year: rows[0],
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 

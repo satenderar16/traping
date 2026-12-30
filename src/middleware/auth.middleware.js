@@ -1,29 +1,28 @@
+// middleware/auth.middleware.js
 import jwt from 'jsonwebtoken';
 import { pool } from '../config/db.js';
 
-const JWT_SECRET = process.env.JWT_SECRET;
-
 export async function requireAuth(req, res, next) {
-  if (!JWT_SECRET) {
-    return res.status(500).json({ error: 'JWT_SECRET is not configured' });
+  const jwtSecret = process.env.JWT_SECRET;
+  if (!jwtSecret) {
+    return res.status(500).json({ error: 'Server authentication is not configured' });
   }
 
   const authHeader = req.get('authorization') || '';
-  const bearerToken = authHeader.startsWith('Bearer ')
+  const token = authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
     : null;
-  const token = bearerToken || req.get('x-auth-token')?.trim() || null;
 
   if (!token) {
     return res.status(401).json({ error: 'Authentication required' });
   }
 
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
+    const payload = jwt.verify(token, jwtSecret);
 
     const { rows } = await pool.query(
       `
-      SELECT id, username, is_active
+      SELECT id, username, role, is_active
       FROM public.users
       WHERE id = $1
         AND is_active = TRUE

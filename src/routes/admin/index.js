@@ -5,6 +5,7 @@ import subjectRouter from './subject.route.js';
 import feeRouter from './fee.route.js';
 import enrollmentRouter from '../admin/enrollment.route.js';
 import academicYearRouter from './academic-year.route.js';
+import batchRouter from './batch.route.js';
 
 const router = Router();
 
@@ -14,5 +15,6 @@ router.use('/subjects', subjectRouter);
 router.use('/fees', feeRouter);
 router.use('/enrollments',enrollmentRouter);
 router.use('/academic-years', academicYearRouter);
+router.use('/batches',batchRouter);
 
 export default router;

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <body>
+    <h3>Update Student (PATCH)</h3>
+    <button id="send">Send PATCH</button>
+    <pre id="out"></pre>
+
+    <script>
+      document.getElementById("send").addEventListener("click", async () => {
+        const url =
+          "http://localhost:3000/admin/students/0efcd4a9-1ae5-403f-811c-28f5d6ba57a2";
+        const out = document.getElementById("out");
+        try {
+          const res = await fetch(url, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: "Riya Verma Updated",
+              father_name: "Sanjay Verma",
+            }),
+          });
+          const text = await res.text();
+          out.textContent = `HTTP ${res.status}\n${text}`;
+        } catch (err) {
+          out.textContent = String(err);
+        }
+      });
+    </script>
+  </body>
+</html>

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { pool } from '../../config/db.js';
-
+//TODO: we will update this after v0 as this endpoint can be replace by the supabase console. 
+// it will reduce UI over creation and endpoint overhead at this stage of project
 const router = Router();
 
 function cleanText(value) {
@@ -10,17 +11,56 @@ function cleanText(value) {
 }
 
 function parseYearId(rawId) {
-  const parsed = Number(rawId);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  if (typeof rawId === 'number') {
+    return Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+  }
+  if (typeof rawId === 'string') {
+    const trimmed = rawId.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
 }
 
-// GET /api/academic-years — List active academic years (supports ?search=...)
+function handlePgError(res, err) {
+  if (err?.code === '22P02') {
+    return res.status(400).json({ error: 'Invalid input syntax' });
+  }
+  if (err?.code === '23505') {
+    return res.status(409).json({
+      error: 'An academic year with that id or label already exists',
+    });
+  }
+  if (err?.code === '23503') {
+    return res.status(400).json({
+      error: 'Referenced academic year is in use or invalid',
+    });
+  }
+  return res.status(500).json({ error: err?.message || 'Internal server error' });
+}
+
+
+
+// GET /admin/academic-years — List active academic years (supports ?search=... ?format=dropdown)
 router.get('/', async (req, res) => {
   const search = cleanText(req.query.search);
+const isDropdown = req.query.format === 'dropdown';
 
   try {
     const values = [];
     let searchClause = '';
+    if (isDropdown ) {
+      const { rows } = await pool.query(
+        `
+        SELECT id, year
+        FROM public.academic_year
+        WHERE deleted_at IS NULL
+        ORDER BY id DESC;
+        `
+      );
+      return res.json(rows);
+    }
 
     if (search) {
       values.push(`%${search}%`);
@@ -48,16 +88,16 @@ router.get('/', async (req, res) => {
 
     return res.json(rows);
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 
-// GET /api/academic-years/:id — Details for one active academic year
+// GET /admin/academic-years/:id — Details for one active academic year
 router.get('/:id', async (req, res) => {
   const yearId = parseYearId(req.params.id);
 
   if (!yearId) {
-    return res.status(400).json({ error: 'Valid integer id is required in URL' });
+    return res.status(400).json({ error: 'Valid positive integer id is required in URL' });
   }
 
   try {
@@ -128,7 +168,7 @@ router.get('/:id', async (req, res) => {
       fees: feesRes.rows,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handlePgError(res, err);
   }
 });
 

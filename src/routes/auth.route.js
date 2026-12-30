@@ -27,6 +27,19 @@ function signToken(user) {
   );
 }
 
+function issueSession(user) {
+  const token = signToken(user);
+  const decoded = jwt.verify(token, JWT_SECRET);
+  const expSeconds = typeof decoded.exp === 'number' ? decoded.exp : null;
+  const nowSeconds = Math.floor(Date.now() / 1000);
+
+  return {
+    token,
+    expires_in: expSeconds !== null ? Math.max(0, expSeconds - nowSeconds) : null,
+    expires_at: expSeconds !== null ? new Date(expSeconds * 1000).toISOString() : null,
+  };
+}
+
 function extractToken(req) {
   const authHeader = req.get('authorization') || '';
   const bearerToken = authHeader.startsWith('Bearer ')
@@ -82,10 +95,10 @@ router.post('/signup', async (req, res) => {
     );
 
     const user = rows[0];
-    const token = signToken(user);
+    const session = issueSession(user);
 
     return res.status(201).json({
-      token,
+      ...session,
       user: {
         id: user.id,
         username: user.username,
@@ -94,6 +107,9 @@ router.post('/signup', async (req, res) => {
       },
     });
   } catch (err) {
+    if (err?.code === '23505') {
+      return res.status(409).json({ error: 'Username already exists' });
+    }
     return res.status(500).json({ error: err.message });
   }
 });
@@ -137,10 +153,10 @@ router.post('/signin', async (req, res) => {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
 
-    const token = signToken(user);
+    const session = issueSession(user);
 
     return res.json({
-      token,
+      ...session,
       user: {
         id: user.id,
         username: user.username,
@@ -152,7 +168,7 @@ router.post('/signin', async (req, res) => {
   }
 });
 
-// POST /api/auth/refresh — Issue a new 30d token when given a valid token
+// POST /api/auth/refresh — Issue a new token when given a valid token
 router.post('/refresh', async (req, res) => {
   if (!JWT_SECRET) {
     return res.status(500).json({ error: 'JWT_SECRET is not configured' });
@@ -182,10 +198,10 @@ router.post('/refresh', async (req, res) => {
       return res.status(401).json({ error: 'User account is inactive or not found' });
     }
 
-    const newToken = signToken(user);
+    const session = issueSession(user);
 
     return res.json({
-      token: newToken,
+      ...session,
       user: {
         id: user.id,
         username: user.username,
